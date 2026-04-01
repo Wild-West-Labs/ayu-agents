@@ -182,6 +182,17 @@ export type OnChatMessageOptions = {
    * chat is cleared via `CF_AGENT_CHAT_CLEAR`.
    */
   body?: Record<string, unknown>;
+  /**
+   * Thread ID for multi-conversation support.
+   *
+   * When set, associates this chat turn with a specific thread (e.g. a Slack
+   * channel, Telegram chat, or web session). Use `messagesInThread(threadId)`
+   * to retrieve only messages belonging to a specific thread.
+   *
+   * The value is persisted to SQLite so it survives Durable Object hibernation
+   * and is passed through to tool continuations automatically.
+   */
+  threadId?: string;
 };
 
 /**
@@ -384,6 +395,7 @@ export class AIChatAgent<
   private _pendingAutoContinuationPastCoalesce = false;
   private _pendingAutoContinuationClientTools: ClientToolSchema[] | undefined;
   private _pendingAutoContinuationBody: Record<string, unknown> | undefined;
+  private _pendingAutoContinuationThreadId: string | undefined;
   private _pendingAutoContinuationErrorPrefix: string | null = null;
   private _pendingAutoContinuationRequestId: string | null = null;
 
@@ -399,6 +411,7 @@ export class AIChatAgent<
     connectionId: string;
     clientTools: ClientToolSchema[] | undefined;
     body: Record<string, unknown> | undefined;
+    threadId: string | undefined;
     errorPrefix: string;
     prerequisite: Promise<boolean> | null;
   } | null = null;
@@ -416,6 +429,14 @@ export class AIChatAgent<
    * @internal
    */
   private _lastBody: Record<string, unknown> | undefined;
+
+  /**
+   * Thread ID from the most recent chat request.
+   * Stored so it can be passed to onChatMessage during tool continuations.
+   * Persisted to SQLite via request context so it survives hibernation.
+   * @internal
+   */
+  private _lastThreadId: string | undefined;
 
   /**
    * Cache of last-persisted JSON for each message ID.
@@ -508,16 +529,38 @@ export class AIChatAgent<
    */
   waitForMcpConnections: boolean | { timeout: number } = { timeout: 10_000 };
 
-  /** Array of chat messages for the current conversation */
+  /** Array of chat messages across all threads */
   messages: ChatMessage[];
+
+  /**
+   * Returns messages belonging to a specific thread.
+   *
+   * Each message is stored with an optional `thread_id` in SQLite.
+   * Use this to retrieve a single conversation when the agent hosts
+   * multiple threads (e.g. web chat, Slack, Telegram, SMS).
+   *
+   * @param threadId - The thread identifier to filter by
+   * @returns Messages belonging to the specified thread, ordered by creation time
+   */
+  messagesInThread(threadId: string): ChatMessage[] {
+    return autoTransformMessages(this._loadMessagesFromDb(threadId));
+  }
 
   constructor(ctx: AgentContext, env: Env) {
     super(ctx, env);
     this.sql`create table if not exists cf_ai_chat_agent_messages (
       id text primary key,
       message text not null,
+      thread_id text,
       created_at datetime default current_timestamp
     )`;
+
+    // Migration: add thread_id column to existing tables that lack it
+    try {
+      this.sql`alter table cf_ai_chat_agent_messages add column thread_id text`;
+    } catch {
+      // Column already exists — expected after the first migration run
+    }
 
     // Key-value table for request context that must survive hibernation
     // (e.g., custom body fields, client tools from the last chat request).
@@ -615,13 +658,19 @@ export class AIChatAgent<
             messages,
             clientTools,
             trigger: _trigger,
+            threadId: _threadId,
             ...customBody
           } = parsed as {
             messages: ChatMessage[];
             clientTools?: ClientToolSchema[];
             trigger?: string;
+            threadId?: string;
             [key: string]: unknown;
           };
+          const requestThreadId =
+            typeof _threadId === "string" && _threadId.length > 0
+              ? _threadId
+              : undefined;
           const chatMessageId = data.id;
           const transformedMessages = autoTransformMessages(messages);
           const requestTrigger: ChatRequestTrigger =
@@ -656,7 +705,8 @@ export class AIChatAgent<
           );
 
           await this.persistMessages(transformedMessages, [connection.id], {
-            _deleteStaleRows: true
+            _deleteStaleRows: true,
+            _threadId: requestThreadId
           });
 
           if (concurrencyDecision.mergeQueuedMessages) {
@@ -726,7 +776,11 @@ export class AIChatAgent<
                 );
               }
 
-              this._setRequestContext(requestClientTools, requestBody);
+              this._setRequestContext(
+                requestClientTools,
+                requestBody,
+                requestThreadId
+              );
 
               this._emit("message:request");
 
@@ -752,7 +806,8 @@ export class AIChatAgent<
                         requestId: chatMessageId,
                         abortSignal,
                         clientTools: requestClientTools,
-                        body: requestBody
+                        body: requestBody,
+                        threadId: requestThreadId
                       }
                     );
 
@@ -795,6 +850,7 @@ export class AIChatAgent<
           this._pendingResumeConnections.clear();
           this._lastClientTools = undefined;
           this._lastBody = undefined;
+          this._lastThreadId = undefined;
           this._persistRequestContext();
           this._persistedMessageCache.clear();
           this.messages = [];
@@ -923,6 +979,7 @@ export class AIChatAgent<
               connection,
               clientTools ?? this._lastClientTools,
               this._lastBody,
+              this._lastThreadId,
               "[AIChatAgent] Tool continuation failed:",
               applyPromise
             );
@@ -949,6 +1006,7 @@ export class AIChatAgent<
               connection,
               this._lastClientTools,
               this._lastBody,
+              this._lastThreadId,
               "[AIChatAgent] Tool approval continuation failed:",
               approvalPromise
             );
@@ -1007,6 +1065,7 @@ export class AIChatAgent<
     connection: Connection,
     clientTools: ClientToolSchema[] | undefined,
     body: Record<string, unknown> | undefined,
+    threadId: string | undefined,
     errorPrefix: string,
     prerequisite?: Promise<boolean>
   ) {
@@ -1016,6 +1075,7 @@ export class AIChatAgent<
       connectionId: connection.id,
       clientTools,
       body,
+      threadId,
       errorPrefix,
       prerequisite: this._mergeAutoContinuationPrerequisite(
         deferred?.prerequisite ?? null,
@@ -1040,6 +1100,7 @@ export class AIChatAgent<
     );
     this._pendingAutoContinuationClientTools = deferred.clientTools;
     this._pendingAutoContinuationBody = deferred.body;
+    this._pendingAutoContinuationThreadId = deferred.threadId;
     this._pendingAutoContinuationErrorPrefix = deferred.errorPrefix;
     this._pendingAutoContinuationPrerequisite = deferred.prerequisite;
     this._pendingAutoContinuationPastCoalesce = false;
@@ -1064,6 +1125,7 @@ export class AIChatAgent<
     this._pendingAutoContinuationConnection = null;
     this._pendingAutoContinuationClientTools = undefined;
     this._pendingAutoContinuationBody = undefined;
+    this._pendingAutoContinuationThreadId = undefined;
     this._pendingAutoContinuationErrorPrefix = null;
     this._pendingAutoContinuationRequestId = null;
     this._pendingAutoContinuationPrerequisite = null;
@@ -1271,6 +1333,8 @@ export class AIChatAgent<
           this._lastBody = JSON.parse(row.value);
         } else if (row.key === "lastClientTools") {
           this._lastClientTools = JSON.parse(row.value);
+        } else if (row.key === "lastThreadId") {
+          this._lastThreadId = row.value;
         }
       } catch {
         // Corrupted row — ignore and let the next request overwrite it
@@ -1302,6 +1366,16 @@ export class AIChatAgent<
     } else {
       this
         .sql`delete from cf_ai_chat_request_context where key = 'lastClientTools'`;
+    }
+    // Persist or delete thread ID
+    if (this._lastThreadId) {
+      this.sql`
+        insert or replace into cf_ai_chat_request_context (key, value)
+        values ('lastThreadId', ${this._lastThreadId})
+      `;
+    } else {
+      this
+        .sql`delete from cf_ai_chat_request_context where key = 'lastThreadId'`;
     }
   }
 
@@ -1343,14 +1417,21 @@ export class AIChatAgent<
     });
   }
 
-  private _loadMessagesFromDb(): ChatMessage[] {
-    const rows =
-      this.sql`select * from cf_ai_chat_agent_messages order by created_at` ||
-      [];
+  private _loadMessagesFromDb(threadId?: string): ChatMessage[] {
+    const rows = threadId
+      ? this
+          .sql`select * from cf_ai_chat_agent_messages where thread_id = ${threadId} order by created_at` ||
+        []
+      : this.sql`select * from cf_ai_chat_agent_messages order by created_at` ||
+        [];
 
     // Populate the persistence cache from DB so incremental persistence
     // can skip SQL writes for messages already stored.
-    this._persistedMessageCache.clear();
+    // Only rebuild cache when loading ALL messages (no thread filter),
+    // otherwise a filtered load would evict cache entries for other threads.
+    if (!threadId) {
+      this._persistedMessageCache.clear();
+    }
 
     return rows
       .map((row) => {
@@ -1531,7 +1612,8 @@ export class AIChatAgent<
     }
 
     await this.persistMessages(mergedMessages, [], {
-      _deleteStaleRows: true
+      _deleteStaleRows: true,
+      _threadId: this._lastThreadId
     });
   }
 
@@ -1640,10 +1722,12 @@ export class AIChatAgent<
 
   private _setRequestContext(
     clientTools?: ClientToolSchema[],
-    body?: Record<string, unknown>
+    body?: Record<string, unknown>,
+    threadId?: string
   ) {
     this._lastClientTools = clientTools?.length ? clientTools : undefined;
     this._lastBody = body && Object.keys(body).length > 0 ? body : undefined;
+    this._lastThreadId = threadId;
     this._persistRequestContext();
   }
 
@@ -1885,6 +1969,7 @@ export class AIChatAgent<
     connection: Connection,
     clientTools: ClientToolSchema[] | undefined,
     body: Record<string, unknown> | undefined,
+    threadId: string | undefined,
     errorPrefix: string,
     prerequisite?: Promise<boolean>
   ) {
@@ -1894,6 +1979,7 @@ export class AIChatAgent<
           connection,
           clientTools,
           body,
+          threadId,
           errorPrefix,
           prerequisite
         );
@@ -1905,6 +1991,7 @@ export class AIChatAgent<
       this._awaitingStreamStartConnections.set(connection.id, connection);
       this._pendingAutoContinuationClientTools = clientTools;
       this._pendingAutoContinuationBody = body;
+      this._pendingAutoContinuationThreadId = threadId;
       this._pendingAutoContinuationErrorPrefix = errorPrefix;
       this._pendingAutoContinuationPrerequisite =
         this._mergeAutoContinuationPrerequisite(
@@ -1919,6 +2006,7 @@ export class AIChatAgent<
     this._awaitingStreamStartConnections.set(connection.id, connection);
     this._pendingAutoContinuationClientTools = clientTools;
     this._pendingAutoContinuationBody = body;
+    this._pendingAutoContinuationThreadId = threadId;
     this._pendingAutoContinuationErrorPrefix = errorPrefix;
     this._pendingAutoContinuationPrerequisite =
       this._mergeAutoContinuationPrerequisite(
@@ -1987,6 +2075,7 @@ export class AIChatAgent<
 
           const clientTools = this._pendingAutoContinuationClientTools;
           const body = this._pendingAutoContinuationBody;
+          const threadId = this._pendingAutoContinuationThreadId;
           this._pendingAutoContinuationPastCoalesce = true;
 
           const abortSignal = this._getAbortSignal(requestId);
@@ -2000,13 +2089,15 @@ export class AIChatAgent<
                 email: undefined
               },
               async () => {
+                this._setRequestContext(clientTools, body, threadId);
                 const response = await this.onChatMessage(
                   async (_finishResult) => {},
                   {
                     requestId,
                     abortSignal,
                     clientTools,
-                    body
+                    body,
+                    threadId
                   }
                 );
 
@@ -2040,9 +2131,10 @@ export class AIChatAgent<
   private async _runProgrammaticChatTurn(
     requestId: string,
     clientTools?: ClientToolSchema[],
-    body?: Record<string, unknown>
+    body?: Record<string, unknown>,
+    threadId?: string
   ): Promise<void> {
-    this._setRequestContext(clientTools, body);
+    this._setRequestContext(clientTools, body, threadId);
 
     await this._tryCatchChat(async () => {
       return agentContext.run(
@@ -2058,7 +2150,8 @@ export class AIChatAgent<
             requestId,
             abortSignal,
             clientTools,
-            body
+            body,
+            threadId
           });
 
           if (response) {
@@ -2181,11 +2274,13 @@ export class AIChatAgent<
       | ChatMessage[]
       | ((
           currentMessages: ChatMessage[]
-        ) => ChatMessage[] | Promise<ChatMessage[]>)
+        ) => ChatMessage[] | Promise<ChatMessage[]>),
+    options?: { threadId?: string }
   ): Promise<SaveMessagesResult> {
     const requestId = nanoid();
     const clientTools = this._lastClientTools;
     const body = this._lastBody;
+    const threadId = options?.threadId ?? this._lastThreadId;
     const epoch = this._chatEpoch;
     let status: SaveMessagesResult["status"] = "completed";
 
@@ -2207,14 +2302,21 @@ export class AIChatAgent<
           return;
         }
 
-        await this.persistMessages(resolvedMessages);
+        await this.persistMessages(resolvedMessages, [], {
+          _threadId: threadId
+        });
 
         if (this._chatEpoch !== epoch) {
           status = "skipped";
           return;
         }
 
-        await this._runProgrammaticChatTurn(requestId, clientTools, body);
+        await this._runProgrammaticChatTurn(
+          requestId,
+          clientTools,
+          body,
+          threadId
+        );
       },
       { epoch }
     );
@@ -2226,8 +2328,11 @@ export class AIChatAgent<
     messages: ChatMessage[],
     excludeBroadcastIds: string[] = [],
     /** @internal */
-    options?: { _deleteStaleRows?: boolean }
+    options?: { _deleteStaleRows?: boolean; _threadId?: string }
   ) {
+    // Resolve thread ID: explicit option > current request context > none
+    const threadId = options?._threadId ?? this._lastThreadId ?? null;
+
     // Merge incoming messages with existing server state to preserve tool outputs.
     // This is critical for client-side tools: the client sends messages without
     // tool outputs, but the server has them via _applyToolResult.
@@ -2247,9 +2352,9 @@ export class AIChatAgent<
       }
 
       this.sql`
-        insert into cf_ai_chat_agent_messages (id, message)
-        values (${safe.id}, ${json})
-        on conflict(id) do update set message = excluded.message
+        insert into cf_ai_chat_agent_messages (id, message, thread_id)
+        values (${safe.id}, ${json}, ${threadId})
+        on conflict(id) do update set message = excluded.message, thread_id = excluded.thread_id
       `;
       this._persistedMessageCache.set(safe.id, json);
     }
@@ -2269,10 +2374,15 @@ export class AIChatAgent<
 
       if (isSubsetOfServer) {
         const keepIds = new Set(mergedMessages.map((m) => m.id));
-        const allDbRows =
-          this.sql<{ id: string }>`
-            select id from cf_ai_chat_agent_messages
-          ` || [];
+        // When a thread is active, only reconcile rows belonging to that thread
+        // to avoid deleting messages from other threads.
+        const allDbRows = threadId
+          ? this.sql<{ id: string }>`
+              select id from cf_ai_chat_agent_messages where thread_id = ${threadId}
+            ` || []
+          : this.sql<{ id: string }>`
+              select id from cf_ai_chat_agent_messages
+            ` || [];
         for (const row of allDbRows) {
           if (!keepIds.has(row.id)) {
             this.sql`
@@ -3209,10 +3319,11 @@ export class AIChatAgent<
               };
               const sanitized = this._sanitizeMessageForPersistence(snapshot);
               const json = JSON.stringify(sanitized);
+              const approvalThreadId = this._lastThreadId ?? null;
               this.sql`
-                INSERT INTO cf_ai_chat_agent_messages (id, message)
-                VALUES (${sanitized.id}, ${json})
-                ON CONFLICT(id) DO UPDATE SET message = excluded.message
+                INSERT INTO cf_ai_chat_agent_messages (id, message, thread_id)
+                VALUES (${sanitized.id}, ${json}, ${approvalThreadId})
+                ON CONFLICT(id) DO UPDATE SET message = excluded.message, thread_id = excluded.thread_id
               `;
               // Track that we persisted early so stream completion can update
               // in place rather than appending a duplicate.
