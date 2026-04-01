@@ -9,7 +9,7 @@
     "durable objects"
   ],
   "type": "module",
-  "version": "0.8.7",
+  "version": "0.9.0",
   "license": "MIT",
   "repository": {
     "directory": "packages/agents",
@@ -26,7 +26,7 @@
   "dependencies": {
     "@babel/plugin-proposal-decorators": "^7.29.0",
     "@cfworker/json-schema": "^4.1.1",
-    "@modelcontextprotocol/sdk": "1.28.0",
+    "@modelcontextprotocol/sdk": "1.29.0",
     "@rolldown/plugin-babel": "^0.2.2",
     "cron-schedule": "^6.0.0",
     "json-schema": "^0.4.0",
@@ -39,14 +39,14 @@
     "yargs": "^18.0.0"
   },
   "devDependencies": {
-    "@ai-sdk/openai": "^3.0.48",
-    "@ai-sdk/react": "^3.0.143",
-    "@cloudflare/workers-oauth-provider": "^0.3.1",
+    "@ai-sdk/openai": "^3.0.49",
+    "@ai-sdk/react": "^3.0.144",
+    "@cloudflare/workers-oauth-provider": "^0.4.0",
     "@types/react": "^19.2.14",
     "@types/yargs": "^17.0.35",
     "@x402/core": "^2.8.0",
     "@x402/evm": "^2.8.0",
-    "ai": "^6.0.141",
+    "ai": "^6.0.142",
     "react": "^19.2.4",
     "vitest-browser-react": "^2.1.0",
     "zod": "^4.3.6"
@@ -167,6 +167,11 @@
       "import": "./dist/mcp/x402.js",
       "require": "./dist/mcp/x402.js"
     },
+    "./chat": {
+      "types": "./dist/chat/index.d.ts",
+      "import": "./dist/chat/index.js",
+      "require": "./dist/chat/index.js"
+    },
     "./ai-chat-agent": {
       "types": "./dist/ai-chat-agent.d.ts",
       "import": "./dist/ai-chat-agent.js",
@@ -220,6 +225,7 @@
     "test:cli": "vitest --project cli",
     "test:react": "vitest --project react",
     "test:workers": "vitest --project workers",
+    "test:chat": "vitest --project chat",
     "test:x402": "vitest --project x402"
   }
 }

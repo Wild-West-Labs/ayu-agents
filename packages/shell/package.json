@@ -1,6 +1,6 @@
 {
   "name": "@cloudflare/shell",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Experimental sandboxed JS execution and filesystem runtime for Cloudflare Workers agents",
   "repository": {
     "directory": "packages/shell",
@@ -15,7 +15,7 @@
     "isomorphic-git": "^1.37.4"
   },
   "devDependencies": {
-    "@cloudflare/vitest-pool-workers": "^0.13.5",
+    "@cloudflare/vitest-pool-workers": "^0.14.0",
     "vitest": "4.1.2"
   },
   "types": "dist/index.d.ts",
