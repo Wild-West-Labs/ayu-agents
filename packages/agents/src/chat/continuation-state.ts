@@ -32,6 +32,7 @@ export interface ContinuationPending {
   requestId: string;
   clientTools?: ClientToolSchema[];
   body?: Record<string, unknown>;
+  threadId?: string;
   errorPrefix: string | null;
   prerequisite: Promise<boolean> | null;
   pastCoalesce: boolean;
@@ -42,6 +43,7 @@ export interface ContinuationDeferred {
   connectionId: string;
   clientTools?: ClientToolSchema[];
   body?: Record<string, unknown>;
+  threadId?: string;
   errorPrefix: string;
   prerequisite: Promise<boolean> | null;
 }
@@ -130,6 +132,7 @@ export class ContinuationState {
       requestId: generateRequestId(),
       clientTools: d.clientTools,
       body: d.body,
+      threadId: d.threadId,
       errorPrefix: d.errorPrefix,
       prerequisite: d.prerequisite,
       pastCoalesce: false
