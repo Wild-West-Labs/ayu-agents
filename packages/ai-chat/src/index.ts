@@ -1803,6 +1803,7 @@ export class AIChatAgent<
       this._continuation.awaitingConnections.set(connection.id, connection);
       this._continuation.pending.clientTools = clientTools;
       this._continuation.pending.body = body;
+      this._continuation.pending.threadId = threadId;
       this._continuation.pending.errorPrefix = errorPrefix;
       this._continuation.pending.prerequisite =
         this._mergeAutoContinuationPrerequisite(
@@ -1819,6 +1820,7 @@ export class AIChatAgent<
       requestId,
       clientTools,
       body,
+      threadId,
       errorPrefix,
       prerequisite: this._mergeAutoContinuationPrerequisite(null, prerequisite),
       pastCoalesce: false
@@ -1877,6 +1879,7 @@ export class AIChatAgent<
 
           const clientTools = this._continuation.pending?.clientTools;
           const body = this._continuation.pending?.body;
+          const threadId = this._continuation.pending?.threadId;
           if (this._continuation.pending) {
             this._continuation.pending.pastCoalesce = true;
           }
